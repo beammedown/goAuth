@@ -2,33 +2,54 @@ package auth
 
 import (
 	utils "beammedown/goAuth/models"
+	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
-	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 )
 
-var jwts = make(map[string]utils.TokenStruct)
+const (
+	issuer        = "caddymanager"
+	tokenLifetime = time.Hour
+)
+
+// jwts holds every active token by ID. A token that is not in here is treated
+// as revoked, even if its signature is valid.
+var (
+	jwtsMu sync.RWMutex
+	jwts   = make(map[string]utils.TokenStruct)
+)
 
 func GetToken(id string) (utils.TokenStruct, error) {
+	jwtsMu.RLock()
+	defer jwtsMu.RUnlock()
 	val, ok := jwts[id]
-	if ok {
-		return val, nil
+	if !ok {
+		return utils.TokenStruct{}, errors.New("no token with this ID registered")
 	}
-	return utils.TokenStruct{}, errors.New("No Token with this ID registered")
+	return val, nil
 }
 
+// SetToken registers a token and drops the ones that have expired.
 func SetToken(id string, content utils.TokenStruct) {
-	utils.Logger.Info().Msg("Adding Item to jwts Map")
-	jwts[string(id)] = content
-	utils.Logger.Info().Msg("Finished adding Item")
+	jwtsMu.Lock()
+	defer jwtsMu.Unlock()
+	now := time.Now().Unix()
+	for key, token := range jwts {
+		if token.Expires <= now {
+			delete(jwts, key)
+		}
+	}
+	jwts[id] = content
 }
+
 func RemoveToken(id string) {
+	jwtsMu.Lock()
+	defer jwtsMu.Unlock()
 	delete(jwts, id)
 }
 
@@ -37,13 +58,7 @@ func loadRSAPrivateKey(path string) (*rsa.PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	key, err := jwt.ParseRSAPrivateKeyFromPEM(keyBytes)
-	if err != nil {
-		return nil, err
-	}
-
-	return key, nil
+	return jwt.ParseRSAPrivateKeyFromPEM(keyBytes)
 }
 
 func loadRSAPublicKey(path string) (*rsa.PublicKey, error) {
@@ -51,49 +66,47 @@ func loadRSAPublicKey(path string) (*rsa.PublicKey, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	key, err := jwt.ParseRSAPublicKeyFromPEM(keyBytes)
-	if err != nil {
-		return nil, err
-	}
-
-	return key, nil
+	return jwt.ParseRSAPublicKeyFromPEM(keyBytes)
 }
 
+// verifyJWT checks signature and expiry and returns the token's ID.
+func verifyJWT(raw string) (string, error) {
+	var claims jwt.RegisteredClaims
+	_, err := jwt.ParseWithClaims(raw, &claims, func(*jwt.Token) (any, error) {
+		return loadRSAPublicKey("public.pem")
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()}))
+	if err != nil {
+		return "", err
+	}
+	return claims.ID, nil
+}
+
+// CreateJWT signs a new token for the user and registers it as active.
 func CreateJWT(username string, role string) (string, error) {
 	key, err := loadRSAPrivateKey("private.pem")
 	if err != nil {
 		return "", err
 	}
-	user := username
-	expires := time.Now().Unix() + 3600
 
-	hasher := sha256.New()
-	nowUnix := fmt.Sprintf("%x", time.Now().Unix())
-	hasher.Write([]byte(nowUnix))
-	token_id := hex.EncodeToString(hasher.Sum(nil))
-
-	t := jwt.NewWithClaims(
-		jwt.SigningMethodRS256,
-		jwt.MapClaims{
-			"iss": "caddymanager",
-			"sub": user,
-			"exp": expires,
-			"jti": token_id,
-			"rol": role,
-		})
-
-	s, err := t.SignedString(key)
+	id := rand.Text()
+	expires := time.Now().Add(tokenLifetime).Unix()
+	signed, err := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss": issuer,
+		"sub": username,
+		"exp": expires,
+		"jti": id,
+		"rol": role,
+	}).SignedString(key)
 	if err != nil {
-		utils.Logger.Error().Err(err).Msg("Error signing JWT")
 		return "", err
 	}
-	SetToken(token_id, utils.TokenStruct{
-		Id:      token_id,
+
+	SetToken(id, utils.TokenStruct{
+		Id:      id,
 		Expires: expires,
-		Issuer:  "caddymanager",
-		User:    user,
+		Issuer:  issuer,
+		User:    username,
 		Role:    role,
 	})
-	return s, nil
+	return signed, nil
 }

@@ -6,11 +6,6 @@ import (
 	"net/http"
 )
 
-type User struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
-}
-
 type NewReverseProxy struct {
 	Route        string    `json:"route"`
 	Redirect     string    `json:"redirect"`
@@ -61,7 +56,6 @@ func SendError(w http.ResponseWriter, detail string, statuscode int) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statuscode)
 	_, _ = fmt.Fprint(w, string(s))
-	return
 }
 
 func RespondwithJson(w http.ResponseWriter, payload interface{}) {
@@ -76,5 +70,4 @@ func RespondwithJson(w http.ResponseWriter, payload interface{}) {
 	w.WriteHeader(http.StatusOK)
 	w.Write(response)
 	Logger.Info().Msg("Finished Responding")
-	return
 }

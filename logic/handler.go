@@ -6,19 +6,30 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 
+	"golang.org/x/crypto/bcrypt"
 	_ "modernc.org/sqlite"
 )
+
+// ErrInvalidCredentials is returned by Authenticate for an unknown user as well
+// as for a wrong password, so callers can't leak which one it was.
+var ErrInvalidCredentials = errors.New("invalid credentials")
+
+// dummyHash is compared against when the user doesn't exist, so that response
+// times don't reveal which usernames are taken.
+var dummyHash = sync.OnceValues(func() ([]byte, error) {
+	return bcrypt.GenerateFromPassword([]byte("dummy"), bcrypt.DefaultCost)
+})
 
 type App struct {
 	DB *sql.DB
 }
 
+// InitDB opens db.sqlite3, recreates the Users table (dropping all existing
+// users) and adds the two default users from the environment.
 func (a *App) InitDB() error {
 	var err error
-	if _, err := os.Stat("db.sqlite3"); errors.Is(err, os.ErrNotExist) {
-		os.Remove("db.sqlite3")
-	}
 	a.DB, err = sql.Open("sqlite", "db.sqlite3")
 	if err != nil {
 		return err
@@ -36,119 +47,61 @@ func (a *App) InitDB() error {
 		`); err != nil {
 		return err
 	}
-	insert_statement := fmt.Sprintf("INSERT INTO Users (username, password, role) VALUES ('%v', '%v', '%v');", os.Getenv("DEFAULT_USER"), os.Getenv("DEFAULT_PASSWORD"), os.Getenv("DEFAULT_ROLE"))
-	if _, err = a.DB.Exec(insert_statement); err != nil {
-		return err
+
+	for _, prefix := range []string{"DEFAULT", "DEFAULT_ADMIN"} {
+		err := a.AddUser(os.Getenv(prefix+"_USER"), os.Getenv(prefix+"_PASSWORD"), os.Getenv(prefix+"_ROLE"))
+		if err != nil {
+			return fmt.Errorf("adding user from %s_USER/%s_PASSWORD: %w", prefix, prefix, err)
+		}
 	}
-
-	insert_statement = fmt.Sprintf("INSERT INTO Users (username, password, role) VALUES ('%v', '%v', '%v');", os.Getenv("DEFAULT_ADMIN_USER"), os.Getenv("DEFAULT_ADMIN_PASSWORD"), os.Getenv("DEFAULT_ADMIN_ROLE"))
-	if _, err = a.DB.Exec(insert_statement); err != nil {
-		return err
-	}
-
-	//	rows, err := a.DB.Query("SELECT * FROM Users;")
-	//	if err != nil {
-	//		return err
-	//	}
-	//	for rows.Next() {
-	//		var id int
-	//		var username string
-	//		var password string
-	//		var role string
-	//		var created_at string
-	//		if err = rows.Scan(&id, &username, &password, &role, &created_at); err != nil {
-	//			return err
-	//		}
-	//		fmt.Println(id)
-	//		fmt.Println(username)
-	//		fmt.Println(password)
-	//		fmt.Println(role)
-	//		fmt.Println(created_at)
-	//	}
-
 	return nil
 }
 
-func (a *App) GetAllResults(statement string) ([]utils.DbSchema, error) {
-	var results []utils.DbSchema
-
-	rows, err := a.DB.Query("SELECT * FROM Users;")
-	if err != nil {
-		return results, err
-	}
-	for rows.Next() {
-		var id int
-		var username string
-		var password string
-		var role string
-		var created_at string
-		if err = rows.Scan(&id, &username, &password, &role, &created_at); err != nil {
-			return results, err
+// Authenticate returns the user if the password matches, and
+// ErrInvalidCredentials if it doesn't or if there is no such user.
+func (a *App) Authenticate(username string, password string) (utils.DbSchema, error) {
+	var user utils.DbSchema
+	err := a.DB.QueryRow(
+		"SELECT id, username, password, role, created_at FROM Users WHERE username = ?", username,
+	).Scan(&user.Id, &user.Username, &user.Password, &user.Role, &user.Created_at)
+	if errors.Is(err, sql.ErrNoRows) {
+		hash, err := dummyHash()
+		if err != nil {
+			return utils.DbSchema{}, err
 		}
-
-		results = append(results, utils.DbSchema{
-			Id:         id,
-			Username:   username,
-			Password:   password,
-			Role:       role,
-			Created_at: created_at,
-		})
+		_ = bcrypt.CompareHashAndPassword(hash, []byte(password))
+		return utils.DbSchema{}, ErrInvalidCredentials
+	}
+	if err != nil {
+		return utils.DbSchema{}, err
 	}
 
-	return results, nil
+	err = bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password))
+	if errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
+		return utils.DbSchema{}, ErrInvalidCredentials
+	}
+	if err != nil {
+		return utils.DbSchema{}, err
+	}
+	return user, nil
 }
 
-func (a *App) GetFirstResult(statement string) (utils.DbSchema, error) {
-	var results utils.DbSchema
-
-	rows, err := a.DB.Query(statement)
-	if err != nil {
-		return results, err
-	}
-	if rows.Next() {
-		var id int
-		var username string
-		var password string
-		var role string
-		var created_at string
-		if err = rows.Scan(&id, &username, &password, &role, &created_at); err != nil {
-			return results, err
-		}
-
-		results = utils.DbSchema{
-			Id:         id,
-			Username:   username,
-			Password:   password,
-			Role:       role,
-			Created_at: created_at,
-		}
-
-	} else {
-		return results, errors.New("No Item Found")
-	}
-	return results, nil
-
-}
-
+// AddUser stores a new user with a hashed password. The role defaults to "user".
 func (a *App) AddUser(username string, password string, role string) error {
 	if username == "" {
-		return errors.New("No username provided")
-	} else if password == "" {
-		return errors.New("No password provided")
+		return errors.New("no username provided")
+	}
+	if password == "" {
+		return errors.New("no password provided")
 	}
 	if role == "" {
 		role = "user"
 	}
 
-	utils.Logger.Info().Msg("Preparing Insertion Execution")
-	insert_statement := fmt.Sprintf("INSERT INTO Users (username, password, role) VALUES ('%v', '%v', '%v');", username, password, role)
-
-	_, err := a.DB.Exec(insert_statement)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
-		utils.Logger.Err(err).Msg("")
 		return err
 	}
-
-	utils.Logger.Info().Msg("Inserted successfully")
-	return nil
+	_, err = a.DB.Exec("INSERT INTO Users (username, password, role) VALUES (?, ?, ?)", username, string(hash), role)
+	return err
 }

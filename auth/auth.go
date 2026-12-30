@@ -2,255 +2,108 @@ package auth
 
 import (
 	"beammedown/goAuth/logic"
-	"beammedown/goAuth/models"
-	"encoding/base64"
+	utils "beammedown/goAuth/models"
+	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
-
-	"github.com/golang-jwt/jwt/v5"
-	"github.com/gorilla/context"
 )
 
 type LoginResponse struct {
 	Token string `json:"token"`
 }
 
-func isBlacklisted(token *jwt.Token, r *http.Request) bool {
-	if claims, ok := token.Claims.(jwt.MapClaims); ok && token.Valid {
-		jti, exists := claims["jti"]
-		if !exists {
-			return true
-		}
-		str, ok := jti.(string)
-		if !ok {
-			return true
-		}
-		_, err := GetToken(str)
+type contextKey struct{}
 
-		if err != nil {
-			utils.Logger.Err(err).Msg("")
-			return true
-		}
-		context.Set(r, "tokenID", str)
-		return false
-	}
-	return true
+// TokenFromContext returns the token that IsAuthorized or IsAdmin verified for
+// this request.
+func TokenFromContext(ctx context.Context) (utils.TokenStruct, bool) {
+	token, ok := ctx.Value(contextKey{}).(utils.TokenStruct)
+	return token, ok
 }
 
+// IsAuthorized only lets requests through that carry a valid, non-revoked
+// bearer token.
 func IsAuthorized(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("authorization") != "" {
-			authlist := strings.Split(r.Header.Get("authorization"), " ")
-			if authlist[0] != "Bearer" {
-				utils.Logger.Info().Msg(fmt.Sprintf("No Bearer Token provided. Instead: %v", authlist[0]))
-				utils.SendError(w, "Bad Auth Header", http.StatusBadRequest)
-				return
-			}
-			if len(authlist) != 2 {
-				utils.Logger.Info().Msg(fmt.Sprintf("Badly Formatted Auth Header: %v", authlist))
-				utils.SendError(w, "Bad Auth Header", http.StatusBadRequest)
-				return
-			}
-
-			token, err := jwt.Parse(authlist[1], func(token *jwt.Token) (interface{}, error) {
-				if _, ok := token.Method.(*jwt.SigningMethodRSA); !ok {
-					return nil, fmt.Errorf("Unexpected signing method: %v", token.Header["alg"])
-				}
-				key, err := loadRSAPublicKey("public.pem")
-				if err != nil {
-					return nil, fmt.Errorf("Couldn't verify signature")
-				}
-				return key, nil
-			})
-
-			if err != nil {
-				utils.Logger.Info().Msg(fmt.Sprintf("Error while checking Token: %v", err.Error()))
-				utils.SendError(w, "Bad Token", http.StatusBadRequest)
-				return
-			}
-
-			switch {
-			case token.Valid:
-				if !isBlacklisted(token, r) {
-					next.ServeHTTP(w, r)
-					return
-				}
-				utils.Logger.Info().Msg("Token is blacklisted")
-				utils.SendError(w, "Unauthorized", http.StatusUnauthorized)
-				return
-			case errors.Is(err, jwt.ErrTokenMalformed):
-				utils.Logger.Info().Msg("Token badly formatted")
-				utils.SendError(w, "Bad Token", http.StatusBadRequest)
-				return
-			case errors.Is(err, jwt.ErrTokenSignatureInvalid):
-				// Invalid signature
-				utils.Logger.Info().Msg("Invalid Signature")
-				utils.SendError(w, "Bad Token", http.StatusBadRequest)
-				return
-			case errors.Is(err, jwt.ErrTokenExpired) || errors.Is(err, jwt.ErrTokenNotValidYet):
-				// Token is either expired or not active yet
-				utils.Logger.Info().Msg("Token expired or not active yet")
-				utils.SendError(w, "Bad Token", http.StatusBadRequest)
-				return
-			default:
-				utils.Logger.Info().Msg(fmt.Sprintf("Couldn't handle this token: %v", err))
-				utils.SendError(w, "Bad Token", http.StatusBadRequest)
-				return
-			}
-		} else {
-			utils.Logger.Info().Msg("No Auth Header")
-			utils.SendError(w, "No Auth Provided", http.StatusBadRequest)
-			return
-		}
-	})
+	return requireToken(next, func(utils.TokenStruct) bool { return true })
 }
 
-func hasAdminRole(token *jwt.Token, r *http.Request) bool {
-	if claims, ok := token.Claims.(jwt.MapClaims); ok && token.Valid {
-		jti, exists := claims["jti"]
-		if !exists {
-			return false
-		}
-		jtis, ok := jti.(string)
-		if !ok {
-			return false
-		}
-		tok, err := GetToken(jtis)
-
-		if err != nil {
-			utils.Logger.Err(err).Msg("")
-			return false
-		}
-		if tok.Role != "admin" {
-			utils.Logger.Info().Msg("Tried to access without admin role")
-			return false
-		}
-		return true
-	}
-	return false
-}
-
+// IsAdmin is IsAuthorized, but additionally requires the "admin" role.
 func IsAdmin(next http.Handler) http.Handler {
+	return requireToken(next, func(token utils.TokenStruct) bool { return token.Role == "admin" })
+}
+
+func requireToken(next http.Handler, allowed func(utils.TokenStruct) bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("authorization") != "" {
-			authlist := strings.Split(r.Header.Get("authorization"), " ")
-			if authlist[0] != "Bearer" {
-				utils.Logger.Info().Msg(fmt.Sprintf("No Bearer Token provided. Instead: %v", authlist[0]))
-				utils.SendError(w, "Bad Auth Header", http.StatusBadRequest)
-				return
-			}
-			if len(authlist) != 2 {
-				utils.Logger.Info().Msg(fmt.Sprintf("Badly Formatted Auth Header: %v", authlist))
-				utils.SendError(w, "Bad Auth Header", http.StatusBadRequest)
-				return
-			}
-
-			token, err := jwt.Parse(authlist[1], func(token *jwt.Token) (interface{}, error) {
-				if _, ok := token.Method.(*jwt.SigningMethodRSA); !ok {
-					return nil, fmt.Errorf("Unexpected signing method: %v", token.Header["alg"])
-				}
-				key, err := loadRSAPublicKey("public.pem")
-				if err != nil {
-					return nil, fmt.Errorf("Couldn't verify signature")
-				}
-				return key, nil
-			})
-
-			if err != nil {
-				utils.Logger.Info().Msg(fmt.Sprintf("Error while checking Token: %v", err.Error()))
-				utils.SendError(w, "Bad Token", http.StatusBadRequest)
-				return
-			}
-
-			switch {
-			case token.Valid:
-				if !isBlacklisted(token, r) && hasAdminRole(token, r) {
-					next.ServeHTTP(w, r)
-					return
-				}
-				utils.Logger.Info().Msg("Token is blacklisted")
-				utils.SendError(w, "Unauthorized", http.StatusUnauthorized)
-				return
-			case errors.Is(err, jwt.ErrTokenMalformed):
-				utils.Logger.Info().Msg("Token badly formatted")
-				utils.SendError(w, "Bad Token", http.StatusBadRequest)
-				return
-			case errors.Is(err, jwt.ErrTokenSignatureInvalid):
-				// Invalid signature
-				utils.Logger.Info().Msg("Invalid Signature")
-				utils.SendError(w, "Bad Token", http.StatusBadRequest)
-				return
-			case errors.Is(err, jwt.ErrTokenExpired) || errors.Is(err, jwt.ErrTokenNotValidYet):
-				// Token is either expired or not active yet
-				utils.Logger.Info().Msg("Token expired or not active yet")
-				utils.SendError(w, "Bad Token", http.StatusBadRequest)
-				return
-			default:
-				utils.Logger.Info().Msg(fmt.Sprintf("Couldn't handle this token: %v", err))
-				utils.SendError(w, "Bad Token", http.StatusBadRequest)
-				return
-			}
-		} else {
+		header := r.Header.Get("Authorization")
+		if header == "" {
 			utils.Logger.Info().Msg("No Auth Header")
 			utils.SendError(w, "No Auth Provided", http.StatusBadRequest)
 			return
 		}
-	})
-}
-
-func Login(appy *logic.App) func(w http.ResponseWriter, r *http.Request) {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" {
-			utils.SendError(w, "Method Not Allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		authHeader := r.Header.Get("authorization")
-		if authHeader == "" {
-			utils.SendError(w, "No Auth Provided", http.StatusBadRequest)
-			return
-		}
-		autharr := strings.Split(authHeader, " ")
-		if autharr[0] != "Basic" {
-			utils.Logger.Debug().Msg(fmt.Sprintf("Bad Auth Header: 'authorization' %v", authHeader))
+		scheme, raw, ok := strings.Cut(header, " ")
+		if !ok || scheme != "Bearer" || raw == "" || strings.Contains(raw, " ") {
+			utils.Logger.Info().Msg("Badly formatted Auth Header")
 			utils.SendError(w, "Bad Auth Header", http.StatusBadRequest)
 			return
 		}
-		authbytes, err := base64.StdEncoding.DecodeString(autharr[1])
+
+		id, err := verifyJWT(raw)
 		if err != nil {
-			utils.SendError(w, "Internal Server Error", http.StatusBadRequest)
+			utils.Logger.Info().Err(err).Msg("Error while checking Token")
+			utils.SendError(w, "Bad Token", http.StatusBadRequest)
 			return
 		}
-
-		authstring := string(authbytes)
-		provideddata := strings.Split(authstring, ":")
-		if len(provideddata) != 2 {
-			utils.SendError(w, "Internal Server Error", http.StatusBadRequest)
-			return
-		}
-		provideduser, providedpass := provideddata[0], provideddata[1]
-
-		statement := fmt.Sprintf("SELECT * FROM Users WHERE username = '%v'", provideduser)
-		res, err := appy.GetFirstResult(statement)
+		token, err := GetToken(id)
 		if err != nil {
-			utils.SendError(w, "Bad Request", http.StatusBadRequest)
+			utils.Logger.Info().Msg("Token is revoked or unknown")
+			utils.SendError(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if !allowed(token) {
+			utils.Logger.Info().Str("user", token.User).Msg("Token lacks the required role")
+			utils.SendError(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
 
-		if provideduser == res.Username && providedpass == res.Password {
-			token, err := CreateJWT(res.Username, res.Role)
-			if err != nil {
-				utils.SendError(w, "Internal Server Error", http.StatusInternalServerError)
-				return
-			}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), contextKey{}, token)))
+	})
+}
 
-			resp := LoginResponse{
-				Token: token,
-			}
-			utils.RespondwithJson(w, resp)
+// Login exchanges HTTP Basic credentials for a signed token.
+func Login(app *logic.App) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			utils.SendError(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		utils.SendError(w, "Login Failed", http.StatusBadRequest)
+		if r.Header.Get("Authorization") == "" {
+			utils.SendError(w, "No Auth Provided", http.StatusBadRequest)
+			return
+		}
+		username, password, ok := r.BasicAuth()
+		if !ok {
+			utils.SendError(w, "Bad Auth Header", http.StatusBadRequest)
+			return
+		}
+
+		user, err := app.Authenticate(username, password)
+		if errors.Is(err, logic.ErrInvalidCredentials) {
+			utils.SendError(w, "Login Failed", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			utils.Logger.Err(err).Msg("Error while authenticating")
+			utils.SendError(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+
+		token, err := CreateJWT(user.Username, user.Role)
+		if err != nil {
+			utils.Logger.Err(err).Msg("Error creating JWT")
+			utils.SendError(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+		utils.RespondwithJson(w, LoginResponse{Token: token})
 	}
 }
