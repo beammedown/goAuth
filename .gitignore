@@ -5,3 +5,5 @@
 *.db
 *.sqlite
 *.db3
+*.sqlite3-*
+*.db-*
