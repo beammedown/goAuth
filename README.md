@@ -60,11 +60,38 @@ auth, err := goauth.New(goauth.Config{Users: store, Tokens: store, Key: key})
 
 For another database, implement `goauth.UserStore` and `goauth.TokenStore`.
 
+## Managing users
+
+| Go | Effect |
+| --- | --- |
+| `auth.ChangePassword(ctx, user, old, new)` | Checks the old password, logs the user out everywhere |
+| `auth.SetPassword(ctx, user, new)` | Same without the old password, for resets by an admin |
+| `auth.SetRole(ctx, user, role)` | Applies from the user's next request on |
+| `auth.RevokeAll(ctx, user)` | Logs the user out everywhere |
+| `auth.DeleteUser(ctx, user)` | Deletes the user and logs them out everywhere |
+
+Two handlers let users do this themselves:
+
+```go
+http.Handle("POST /logout-all", auth.LogoutAllHandler())
+http.Handle("POST /password", auth.ChangePasswordHandler()) // {"old_password":"...","new_password":"..."}, returns a new token
+```
+
+## Rate limiting
+
+After 20 wrong passwords from one IP address, or 100 for one username, within 15 minutes, further attempts get 429 with a `Retry-After` header. Change this with `MaxFailuresPerClient`, `MaxFailuresPerUser` and `FailureWindow` in the config.
+
+- **Behind a reverse proxy, set `Config.ClientIP`.** Otherwise all clients share the proxy's address and lock each other out. Only read a header that your proxy overwrites, since clients can forge the others:
+
+  ```go
+  ClientIP: func(r *http.Request) string { return r.Header.Get("X-Real-IP") },
+  ```
+- Failures are counted in memory: a restart resets them, and several instances count separately.
+
 ## Behaviour
 
 - Missing or invalid tokens and wrong credentials get 401, a missing role gets 403. Error bodies look like `{"code":401,"detail":"Invalid token"}`.
-- A token keeps the role the user had at login until it expires (after one hour by default) or is revoked.
-- `LoginHandler` reads HTTP Basic credentials. For a JSON or form login, call `auth.Login` in your own handler.
-- There is no rate limiting; put it in front of the login route.
+- Tokens expire after one hour by default. Role changes apply to existing tokens immediately, and tokens of deleted users stop working.
+- `LoginHandler` reads HTTP Basic credentials. For a JSON or form login, call `auth.LoginRequest` in your own handler.
 
 [`examples/server`](examples/server) is a complete server. Run it with `go run ./examples/server`.

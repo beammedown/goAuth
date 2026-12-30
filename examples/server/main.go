@@ -69,6 +69,8 @@ func routes(auth *goauth.Auth) http.Handler {
 	})
 	mux.Handle("POST /api/v1/auth/login", auth.LoginHandler())
 	mux.Handle("POST /api/v1/auth/logout", auth.LogoutHandler())
+	mux.Handle("POST /api/v1/auth/logout-all", auth.LogoutAllHandler())
+	mux.Handle("POST /api/v1/auth/password", auth.ChangePasswordHandler())
 	mux.Handle("GET /api/v1/me", auth.RequireUser(http.HandlerFunc(me)))
 	mux.Handle("GET /api/v1/manage", auth.RequireRole("admin")(http.HandlerFunc(manage)))
 	return mux

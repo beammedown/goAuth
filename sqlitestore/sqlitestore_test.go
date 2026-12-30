@@ -109,3 +109,35 @@ func TestDropsExpiredAndConcurrentSaves(t *testing.T) {
 		t.Errorf("old: got %v", err)
 	}
 }
+
+func TestUpdateAndDeleteUser(t *testing.T) {
+	store, _ := open(t, filepath.Join(t.TempDir(), "db.sqlite3"))
+	want := goauth.User{Username: "bob", PasswordHash: "hash", Role: "user", Generation: "1"}
+	if err := store.CreateUser(t.Context(), want); err != nil {
+		t.Fatal(err)
+	}
+	check := func(update goauth.UserUpdate) {
+		t.Helper()
+		if err := store.UpdateUser(t.Context(), "bob", update); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := store.GetUser(t.Context(), "bob"); err != nil || got != want {
+			t.Errorf("got %+v, %v, want %+v", got, err, want)
+		}
+	}
+	want.Role = "admin"
+	check(goauth.UserUpdate{Role: "admin"})
+	want.PasswordHash, want.Generation = "hash2", "2"
+	check(goauth.UserUpdate{PasswordHash: "hash2", Generation: "2"})
+	check(goauth.UserUpdate{})
+
+	if err := store.DeleteUser(t.Context(), "bob"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteUser(t.Context(), "bob"); !errors.Is(err, goauth.ErrUserNotFound) {
+		t.Errorf("DeleteUser: got %v", err)
+	}
+	if err := store.UpdateUser(t.Context(), "bob", goauth.UserUpdate{Role: "x"}); !errors.Is(err, goauth.ErrUserNotFound) {
+		t.Errorf("UpdateUser: got %v", err)
+	}
+}

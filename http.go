@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -59,7 +61,7 @@ func (a *Auth) require(next http.Handler, allowed func(Token) bool) http.Handler
 }
 
 // LoginHandler exchanges HTTP Basic credentials for {"token": "..."}. To accept
-// credentials in another form, call Login from your own handler.
+// credentials in another form, call LoginRequest from your own handler.
 func (a *Auth) LoginHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		username, password, ok := r.BasicAuth()
@@ -67,7 +69,10 @@ func (a *Auth) LoginHandler() http.Handler {
 			writeError(w, http.StatusUnauthorized, "Basic credentials required")
 			return
 		}
-		signed, err := a.Login(r.Context(), username, password)
+		signed, err := a.LoginRequest(r, username, password)
+		if tooManyAttempts(w, err) {
+			return
+		}
 		if errors.Is(err, ErrInvalidCredentials) {
 			writeError(w, http.StatusUnauthorized, "Login failed")
 			return
@@ -76,8 +81,7 @@ func (a *Auth) LoginHandler() http.Handler {
 			a.internalError(w, r, err)
 			return
 		}
-		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, http.StatusOK, map[string]string{"token": signed})
+		writeToken(w, signed)
 	})
 }
 
@@ -93,9 +97,81 @@ func (a *Auth) LogoutHandler() http.Handler {
 	}))
 }
 
+// LogoutAllHandler revokes all tokens of the user who sent the request and
+// answers with 204.
+func (a *Auth) LogoutAllHandler() http.Handler {
+	return a.RequireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token, _ := TokenFromContext(r.Context())
+		if err := a.RevokeAll(r.Context(), token.Username); err != nil {
+			a.internalError(w, r, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+}
+
+// ChangePasswordHandler changes the password of the user who sent the request.
+// It expects {"old_password": "...", "new_password": "..."}, revokes all of the
+// user's tokens and answers with a new one as {"token": "..."}. A wrong old
+// password is answered with 403.
+func (a *Auth) ChangePasswordHandler() http.Handler {
+	return a.RequireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			OldPassword string `json:"old_password"`
+			NewPassword string `json:"new_password"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "Invalid request body")
+			return
+		}
+
+		token, _ := TokenFromContext(r.Context())
+		user, err := a.changePassword(r.Context(), a.client(r), token.Username, body.OldPassword, body.NewPassword)
+		if tooManyAttempts(w, err) {
+			return
+		}
+		if errors.Is(err, ErrInvalidPassword) {
+			writeError(w, http.StatusBadRequest, "New password must have between 1 and 72 bytes")
+			return
+		}
+		if errors.Is(err, ErrInvalidCredentials) {
+			writeError(w, http.StatusForbidden, "Wrong password")
+			return
+		}
+		if err != nil {
+			a.internalError(w, r, err)
+			return
+		}
+
+		signed, err := a.issue(r.Context(), user)
+		if err != nil {
+			a.internalError(w, r, err)
+			return
+		}
+		writeToken(w, signed)
+	}))
+}
+
+// tooManyAttempts answers with 429 if err is a TooManyAttemptsError.
+func tooManyAttempts(w http.ResponseWriter, err error) bool {
+	var limited *TooManyAttemptsError
+	if !errors.As(err, &limited) {
+		return false
+	}
+	seconds := int(math.Ceil(limited.RetryAfter.Seconds()))
+	w.Header().Set("Retry-After", strconv.Itoa(seconds))
+	writeError(w, http.StatusTooManyRequests, "Too many failed attempts")
+	return true
+}
+
 func (a *Auth) internalError(w http.ResponseWriter, r *http.Request, err error) {
 	a.logger.ErrorContext(r.Context(), "goauth: request failed", "path", r.URL.Path, "error", err)
 	writeError(w, http.StatusInternalServerError, "Internal server error")
+}
+
+func writeToken(w http.ResponseWriter, signed string) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]string{"token": signed})
 }
 
 func writeError(w http.ResponseWriter, code int, detail string) {

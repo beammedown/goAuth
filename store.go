@@ -1,6 +1,7 @@
 package goauth
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"sync"
@@ -19,14 +20,27 @@ type User struct {
 	Username     string
 	PasswordHash string `json:"-"`
 	Role         string
+	// Generation is a random value that is copied to the user's tokens. Tokens
+	// of another generation than the user's current one are invalid.
+	Generation string `json:"-"`
 }
 
-// Token is an active login. The role is the one the user had at login.
+// UserUpdate lists the fields of a User to change. Empty ones stay as they are.
+type UserUpdate struct {
+	PasswordHash string
+	Role         string
+	Generation   string
+}
+
+// Token is an active login.
 type Token struct {
-	ID        string
-	Username  string
-	Role      string
-	ExpiresAt time.Time
+	ID       string
+	Username string
+	// Role is the user's current role in tokens returned by an Auth, and the one
+	// at login in a TokenStore.
+	Role       string
+	Generation string `json:"-"`
+	ExpiresAt  time.Time
 }
 
 // UserStore stores accounts. Implementations must be safe for concurrent use.
@@ -35,6 +49,11 @@ type UserStore interface {
 	GetUser(ctx context.Context, username string) (User, error)
 	// CreateUser returns ErrUserExists if the username is taken.
 	CreateUser(ctx context.Context, user User) error
+	// UpdateUser must apply the update atomically, without writing back fields
+	// that are empty in it. It returns ErrUserNotFound if there is no such user.
+	UpdateUser(ctx context.Context, username string, update UserUpdate) error
+	// DeleteUser returns ErrUserNotFound if there is no such user.
+	DeleteUser(ctx context.Context, username string) error
 }
 
 // TokenStore stores the active tokens; a token that isn't in it is not
@@ -75,6 +94,30 @@ func (s *MemoryUserStore) CreateUser(_ context.Context, user User) error {
 		return ErrUserExists
 	}
 	s.users[user.Username] = user
+	return nil
+}
+
+func (s *MemoryUserStore) UpdateUser(_ context.Context, username string, update UserUpdate) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	user, ok := s.users[username]
+	if !ok {
+		return ErrUserNotFound
+	}
+	user.PasswordHash = cmp.Or(update.PasswordHash, user.PasswordHash)
+	user.Role = cmp.Or(update.Role, user.Role)
+	user.Generation = cmp.Or(update.Generation, user.Generation)
+	s.users[username] = user
+	return nil
+}
+
+func (s *MemoryUserStore) DeleteUser(_ context.Context, username string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.users[username]; !ok {
+		return ErrUserNotFound
+	}
+	delete(s.users, username)
 	return nil
 }
 
